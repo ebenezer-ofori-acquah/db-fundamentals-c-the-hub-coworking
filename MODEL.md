@@ -152,7 +152,7 @@ erDiagram
         bigint booking_id PK
         bigint member_id FK
         bigint resource_id FK
-        timestamptz hour_starting
+        timestamp hour_starting
         text status
         text created_by
         timestamptz created_at
