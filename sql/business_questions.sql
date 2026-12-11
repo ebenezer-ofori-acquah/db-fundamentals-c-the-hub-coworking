@@ -131,19 +131,7 @@ ORDER BY i.member_email;
 -- 4. Compare February room usage with the allowance on the plan active Feb 28.
 -- No proration is assumed for plan changes during February (see MODEL.md).
 
-WITH february_room_usage AS (
-    SELECT
-        b.member_id,
-        COUNT(*)::integer AS room_hours_used
-    FROM booking b
-    JOIN resource r ON r.resource_id = b.resource_id
-    WHERE r.resource_type = 'ROOM'
-      AND b.status = 'ACTIVE'
-      AND b.hour_starting >= TIMESTAMP '2025-02-01 00:00:00'
-      AND b.hour_starting < TIMESTAMP '2025-03-01 00:00:00'
-    GROUP BY b.member_id
-),
-plan_on_february_28 AS (
+WITH plan_on_february_28 AS (
     SELECT DISTINCT ON (mph.member_id)
         mph.member_id,
         mph.plan_version_id
@@ -172,8 +160,9 @@ JOIN plan_price_history pph
     ON pph.plan_version_id = pv.plan_version_id
    AND pph.valid_from <= DATE '2025-02-28'
    AND (pph.valid_to IS NULL OR pph.valid_to > DATE '2025-02-28')
-LEFT JOIN february_room_usage u
+LEFT JOIN member_monthly_room_usage u
     ON u.member_id = m.member_id
+   AND u.billing_month = DATE '2025-02-01'
 WHERE COALESCE(u.room_hours_used, 0) < pph.included_room_hours
 ORDER BY unused_room_hours DESC, m.full_name;
 

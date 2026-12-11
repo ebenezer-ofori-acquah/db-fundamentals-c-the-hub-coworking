@@ -372,6 +372,10 @@ The model has two kinds of history:
 
 The invoice points to the exact price-history row used when it was issued, so later price changes do not replace the historical source.
 
+### Improvement: monthly room-usage view
+
+`member_monthly_room_usage` summarizes active room hours by member and month. It is a reusable report for monitoring usage and comparing it with plan allowances. Question 4 uses the view for February rather than repeating the room-usage aggregation.
+
 ### Future virtual-office membership
 
 The future change is handled by `plan_type` and `plan_entitlement`. A virtual plan can be added as another row in `plan` with virtual-office entitlements. Existing members, resources, bookings, and invoices do not need new tables.
@@ -392,7 +396,7 @@ A document store would be reasonable if notes became an independent feature with
 |---|---|---|
 | Room utilization | `resource`, `booking` | Generate weekday hours from 09:00 to 17:00 and left join room bookings so rooms with no bookings remain. |
 | Revenue per member | `member`, `staging.invoices_raw` | Sum staged issued and paid source amounts by member and billing month; include members with no invoices. |
-| Members below allowance | `member`, `booking`, `resource`, `member_plan_history`, `plan_price_history` | Count February room hours and compare them with the included hours on the plan and price period active on 2025-02-28; do not prorate plan changes. |
+| Members below allowance | `member`, `member_monthly_room_usage`, `member_plan_history`, `plan_price_history` | Compare February room hours from the view with the included hours on the plan and price period active on 2025-02-28; do not prorate plan changes. |
 | Reconstruct Zainab’s invoice | `staging.invoices_raw` for the current report; normalized invoice tables later | Report the staged amount and status now. Wait for issue time and line details before normalized reconstruction. |
 | Plan on a date | `member_plan_history`, `plan_version`, `plan` | Select the history row whose half-open period contains the requested date. |
 

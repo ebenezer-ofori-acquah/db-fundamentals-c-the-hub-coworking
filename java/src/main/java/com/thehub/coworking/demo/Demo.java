@@ -57,19 +57,24 @@ public final class Demo {
             System.out.println("Member updated: " + member.getFullName() + " (" + member.getEmail() + ")");
         } catch (SQLException | RuntimeException exception) {
             failure = exception;
-            throw exception;
-        } finally {
-            SQLException cleanupFailure = cleanup(memberDao, companyDao, member, companyId);
-            if (cleanupFailure != null) {
-                if (failure != null) {
-                    failure.addSuppressed(cleanupFailure);
-                } else {
-                    throw cleanupFailure;
-                }
+        }
+
+        SQLException cleanupFailure = cleanup(memberDao, companyDao, member, companyId);
+        if (cleanupFailure != null) {
+            if (failure != null) {
+                failure.addSuppressed(cleanupFailure);
             } else {
-                System.out.println("Demo rows deleted.");
+                failure = cleanupFailure;
             }
         }
+
+        if (failure instanceof SQLException sqlException) {
+            throw sqlException;
+        }
+        if (failure instanceof RuntimeException runtimeException) {
+            throw runtimeException;
+        }
+        System.out.println("Demo rows deleted.");
     }
 
     private static SQLException cleanup(
