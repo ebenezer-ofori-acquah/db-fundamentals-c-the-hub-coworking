@@ -43,7 +43,7 @@ CREATE TABLE member (
     CONSTRAINT ck_member_email_not_blank CHECK (btrim(email) <> '')
 );
 
-/* Email comparison is case-insensitive for the business identifier. */
+-- Email is a case-insensitive member identifier; this index prevents duplicates.
 CREATE UNIQUE INDEX uq_member_email_lower
     ON member (lower(email));
 
@@ -222,7 +222,7 @@ BEGIN
     IF EXISTS (
         SELECT 1
         FROM invoice
-        WHERE plan_price_history_id_at_issue = OLD.plan_price_history_id
+        WHERE plan_price_history_id_for_month = OLD.plan_price_history_id
           AND status <> 'DRAFT'
     ) AND (
         NEW.plan_version_id IS DISTINCT FROM OLD.plan_version_id
@@ -242,12 +242,9 @@ BEGIN
     IF NEW.valid_to IS NOT NULL AND EXISTS (
         SELECT 1
         FROM invoice
-        WHERE plan_price_history_id_at_issue = OLD.plan_price_history_id
+        WHERE plan_price_history_id_for_month = OLD.plan_price_history_id
           AND status <> 'DRAFT'
-          AND (
-              billing_month >= NEW.valid_to
-              OR (issued_at IS NOT NULL AND issued_at::date >= NEW.valid_to)
-          )
+          AND (billing_month + INTERVAL '1 month')::date > NEW.valid_to
     ) THEN
         RAISE EXCEPTION 'A price period cannot end before an invoice that references it';
     END IF;
@@ -497,50 +494,60 @@ GROUP BY b.member_id, date_trunc('month', b.hour_starting)::date;
 CREATE TABLE invoice (
     invoice_id                    bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     invoice_no                    text NOT NULL,
-    member_id                     bigint NOT NULL REFERENCES member(member_id) ON DELETE RESTRICT,
+    member_id                     bigint REFERENCES member(member_id) ON DELETE RESTRICT,
+    member_email                  text NOT NULL,
     bill_to_company_id            bigint REFERENCES company(company_id) ON DELETE RESTRICT,
     billing_month                 date NOT NULL,
-    plan_price_history_id_at_issue bigint NOT NULL
+    plan_price_history_id_for_month bigint
         REFERENCES plan_price_history(plan_price_history_id) ON DELETE RESTRICT,
     total_amount_ghs              numeric(12,2) NOT NULL,
     status                        invoice_status NOT NULL DEFAULT 'DRAFT',
-    issued_at                     timestamptz,
 
     CONSTRAINT uq_invoice_no UNIQUE (invoice_no),
     CONSTRAINT uq_member_billing_month UNIQUE (member_id, billing_month),
     CONSTRAINT ck_invoice_no_not_blank CHECK (btrim(invoice_no) <> ''),
+    CONSTRAINT ck_invoice_member_email_not_blank CHECK (btrim(member_email) <> ''),
+    CONSTRAINT ck_invoice_member_plan_consistency CHECK (
+        (member_id IS NULL) = (plan_price_history_id_for_month IS NULL)
+    ),
     CONSTRAINT ck_invoice_billing_month_first_day CHECK (
         billing_month = date_trunc('month', billing_month)::date
     ),
-    CONSTRAINT ck_invoice_total_amount_nonnegative CHECK (total_amount_ghs >= 0),
-    CONSTRAINT ck_invoice_issue_timestamp_required CHECK (
-        status NOT IN ('ISSUED', 'PAID') OR issued_at IS NOT NULL
-    )
+    CONSTRAINT ck_invoice_total_amount_nonnegative CHECK (total_amount_ghs >= 0)
 );
 
-CREATE FUNCTION validate_invoice_plan_at_issue()
+CREATE UNIQUE INDEX uq_invoice_email_billing_month
+    ON invoice (lower(btrim(member_email)), billing_month);
+
+CREATE FUNCTION validate_invoice_plan_for_month()
 RETURNS trigger
 LANGUAGE plpgsql
 AS $$
+DECLARE
+    month_end_date date;
 BEGIN
-    IF NEW.status IN ('ISSUED', 'PAID') THEN
-        IF NEW.issued_at IS NULL THEN
-            RAISE EXCEPTION 'Set issued_at before issuing or paying an invoice';
-        END IF;
+    month_end_date := (NEW.billing_month + INTERVAL '1 month')::date - 1;
 
+    IF NEW.plan_price_history_id_for_month IS NOT NULL THEN
         IF NOT EXISTS (
             SELECT 1
             FROM plan_price_history price
+            JOIN plan_version version
+              ON version.plan_version_id = price.plan_version_id
             JOIN member_plan_history member_plan
               ON member_plan.plan_version_id = price.plan_version_id
-            WHERE price.plan_price_history_id = NEW.plan_price_history_id_at_issue
+            WHERE price.plan_price_history_id = NEW.plan_price_history_id_for_month
+              AND price.monthly_fee_ghs = NEW.total_amount_ghs
               AND member_plan.member_id = NEW.member_id
-              AND NEW.issued_at::date >= price.valid_from
-              AND (price.valid_to IS NULL OR NEW.issued_at::date < price.valid_to)
-              AND NEW.issued_at::date >= member_plan.valid_from
-              AND (member_plan.valid_to IS NULL OR NEW.issued_at::date < member_plan.valid_to)
+              AND member_plan.valid_from <= month_end_date
+              AND (member_plan.valid_to IS NULL OR member_plan.valid_to > month_end_date)
+              AND price.valid_from <= month_end_date
+              AND (price.valid_to IS NULL OR price.valid_to > month_end_date)
+              AND version.valid_from <= month_end_date
+              AND (version.valid_to IS NULL OR version.valid_to > month_end_date)
         ) THEN
-            RAISE EXCEPTION 'The selected plan price must match the member plan active when the invoice is issued';
+            RAISE EXCEPTION
+                'Invoice total and plan price must match the member plan active at billing-month end';
         END IF;
     END IF;
 
@@ -548,10 +555,68 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER trg_validate_invoice_plan_at_issue
+CREATE TRIGGER trg_validate_invoice_plan_for_month
     BEFORE INSERT OR UPDATE ON invoice
     FOR EACH ROW
-    EXECUTE FUNCTION validate_invoice_plan_at_issue();
+    EXECUTE FUNCTION validate_invoice_plan_for_month();
+
+CREATE FUNCTION validate_invoices_after_member_plan_change()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM invoice
+        WHERE invoice.member_id = NEW.member_id
+          AND invoice.status <> 'DRAFT'
+          AND NOT EXISTS (
+              SELECT 1
+              FROM plan_price_history price
+              JOIN plan_version version
+                ON version.plan_version_id = price.plan_version_id
+              JOIN member_plan_history member_plan
+                ON member_plan.plan_version_id = price.plan_version_id
+               AND member_plan.member_id = invoice.member_id
+              WHERE price.plan_price_history_id =
+                    invoice.plan_price_history_id_for_month
+                AND price.monthly_fee_ghs = invoice.total_amount_ghs
+                AND member_plan.valid_from <=
+                    ((invoice.billing_month + INTERVAL '1 month')::date - 1)
+                AND (
+                    member_plan.valid_to IS NULL
+                    OR member_plan.valid_to >
+                       ((invoice.billing_month + INTERVAL '1 month')::date - 1)
+                )
+                AND price.valid_from <=
+                    ((invoice.billing_month + INTERVAL '1 month')::date - 1)
+                AND (
+                    price.valid_to IS NULL
+                    OR price.valid_to >
+                       ((invoice.billing_month + INTERVAL '1 month')::date - 1)
+                )
+                AND version.valid_from <=
+                    ((invoice.billing_month + INTERVAL '1 month')::date - 1)
+                AND (
+                    version.valid_to IS NULL
+                    OR version.valid_to >
+                       ((invoice.billing_month + INTERVAL '1 month')::date - 1)
+                )
+          )
+    ) THEN
+        RAISE EXCEPTION
+            'A member-plan change would invalidate an issued invoice fee or plan';
+    END IF;
+
+    RETURN NULL;
+END;
+$$;
+
+CREATE CONSTRAINT TRIGGER trg_validate_invoices_after_member_plan_change
+    AFTER INSERT OR UPDATE ON member_plan_history
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW
+    EXECUTE FUNCTION validate_invoices_after_member_plan_change();
 
 CREATE FUNCTION protect_invoice_after_issue()
 RETURNS trigger
@@ -570,20 +635,20 @@ BEGIN
             NEW.invoice_id,
             NEW.invoice_no,
             NEW.member_id,
+            NEW.member_email,
             NEW.bill_to_company_id,
             NEW.billing_month,
-            NEW.plan_price_history_id_at_issue,
-            NEW.total_amount_ghs,
-            NEW.issued_at
+            NEW.plan_price_history_id_for_month,
+            NEW.total_amount_ghs
         ) IS DISTINCT FROM ROW(
             OLD.invoice_id,
             OLD.invoice_no,
             OLD.member_id,
+            OLD.member_email,
             OLD.bill_to_company_id,
             OLD.billing_month,
-            OLD.plan_price_history_id_at_issue,
-            OLD.total_amount_ghs,
-            OLD.issued_at
+            OLD.plan_price_history_id_for_month,
+            OLD.total_amount_ghs
         ) THEN
             RAISE EXCEPTION 'An issued invoice cannot be edited';
         END IF;
@@ -765,5 +830,46 @@ CREATE CONSTRAINT TRIGGER trg_check_invoice_line_total
     DEFERRABLE INITIALLY DEFERRED
     FOR EACH ROW
     EXECUTE FUNCTION check_invoice_total_after_change();
+
+CREATE VIEW invoice_monthly_details AS
+WITH invoice_plan_periods AS (
+    SELECT
+        invoice.invoice_id,
+        plan.plan_name,
+        MIN(GREATEST(member_plan.valid_from, invoice.billing_month)) AS first_day_in_month
+    FROM invoice
+    JOIN member_plan_history member_plan
+      ON member_plan.member_id = invoice.member_id
+     AND member_plan.valid_from < (invoice.billing_month + INTERVAL '1 month')::date
+     AND (member_plan.valid_to IS NULL OR member_plan.valid_to > invoice.billing_month)
+    JOIN plan_version version
+      ON version.plan_version_id = member_plan.plan_version_id
+    JOIN plan
+      ON plan.plan_id = version.plan_id
+    GROUP BY invoice.invoice_id, plan.plan_name
+),
+invoice_plans AS (
+    SELECT
+        invoice_id,
+        string_agg(plan_name, ', ' ORDER BY first_day_in_month, plan_name) AS plans
+    FROM invoice_plan_periods
+    GROUP BY invoice_id
+)
+SELECT
+    invoice.invoice_id,
+    invoice.invoice_no,
+    invoice.member_id,
+    invoice.member_email,
+    invoice.bill_to_company_id,
+    invoice.billing_month,
+    invoice_plans.plans,
+    price.monthly_fee_ghs AS monthly_plan_fee_ghs,
+    invoice.total_amount_ghs,
+    invoice.status
+FROM invoice
+LEFT JOIN invoice_plans
+  ON invoice_plans.invoice_id = invoice.invoice_id
+LEFT JOIN plan_price_history price
+  ON price.plan_price_history_id = invoice.plan_price_history_id_for_month;
 
 COMMIT;

@@ -1,4 +1,4 @@
--- 1a. Check the number of rows in each main table.
+-- Validation: show row counts for the normalized tables.
 SELECT 'member' AS table_name, COUNT(*) AS row_count FROM member
 UNION ALL
 SELECT 'plan', COUNT(*) FROM plan
@@ -11,8 +11,76 @@ SELECT 'booking', COUNT(*) FROM booking
 UNION ALL
 SELECT 'invoice', COUNT(*) FROM invoice;
 
--- 1b. Confirm that the final table contains no duplicate active resource-hours.
--- The source-file conflict is checked in the staging query below.
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM booking
+        WHERE status = 'ACTIVE'
+        GROUP BY resource_id, hour_starting
+        HAVING COUNT(*) > 1
+    ) THEN
+        RAISE EXCEPTION 'Duplicate active resource-hour bookings found';
+    END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM member_plan_history a
+        JOIN member_plan_history b
+          ON b.member_id = a.member_id
+         AND b.member_plan_history_id > a.member_plan_history_id
+         AND daterange(a.valid_from, a.valid_to, '[)')
+             && daterange(b.valid_from, b.valid_to, '[)')
+    ) THEN
+        RAISE EXCEPTION 'Overlapping member plan-history periods found';
+    END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM plan_price_history a
+        JOIN plan_price_history b
+          ON b.plan_version_id = a.plan_version_id
+         AND b.plan_price_history_id > a.plan_price_history_id
+         AND daterange(a.valid_from, a.valid_to, '[)')
+             && daterange(b.valid_from, b.valid_to, '[)')
+    ) THEN
+        RAISE EXCEPTION 'Overlapping plan price-history periods found';
+    END IF;
+END;
+$$;
+
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM invoice_monthly_details
+        WHERE member_id IS NOT NULL
+          AND (
+              plans IS NULL
+              OR monthly_plan_fee_ghs IS NULL
+              OR total_amount_ghs <> monthly_plan_fee_ghs
+          )
+    ) THEN
+        RAISE EXCEPTION
+            'A matched invoice does not agree with its month-end plan fee and history';
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1
+        FROM invoice_monthly_details
+        WHERE lower(btrim(member_email)) = 'bright@voltalabs.com'
+          AND billing_month = DATE '2025-01-01'
+          AND plans = 'RESIDENT, STUDIO'
+          AND monthly_plan_fee_ghs = 2000
+          AND total_amount_ghs = 2000
+    ) THEN
+        RAISE EXCEPTION
+            'Bright''s January invoice must list both plans and use the STUDIO monthly fee';
+    END IF;
+END;
+$$;
+
+-- Validation: report duplicate active resource-hours in the normalized table.
 SELECT
     resource_id,
     hour_starting,
@@ -23,14 +91,13 @@ GROUP BY resource_id, hour_starting
 HAVING COUNT(*) > 1
 ORDER BY hour_starting, resource_id;
 
--- 1c. Check for bookings that are not whole-hour bookings.
+-- Validation: report bookings that do not start on a whole hour.
 SELECT booking_id, hour_starting
 FROM booking
 WHERE EXTRACT(MINUTE FROM hour_starting) <> 0
    OR EXTRACT(SECOND FROM hour_starting) <> 0;
 
--- 1d. Check plan-history overlaps for one member.
--- Replace the email when investigating a specific member.
+-- Validation: inspect one member's plan-history boundaries.
 SELECT
     m.email,
     mph.member_plan_history_id,
@@ -45,7 +112,7 @@ JOIN member m ON m.member_id = mph.member_id
 WHERE m.email = 'zainab@sahelfoods.com'
 ORDER BY mph.valid_from;
 
--- 2. Room utilization: count weekday booking starts from 09:00 through 16:00.
+-- Business question 1: calculate room utilization for weekday starts 09:00–16:00.
 -- The LEFT JOIN keeps rooms with no bookings in the result.
 
 WITH february_weekdays AS (
@@ -89,46 +156,44 @@ SELECT
 FROM room_usage
 ORDER BY resource_name;
 
--- 3. Sum staged ISSUED/PAID amounts; retain members without invoices and
+-- Business question 2: sum ISSUED/PAID invoice amounts; retain members without invoices and
 -- unmatched invoice emails.
 
-WITH staged_revenue AS (
+WITH invoice_revenue AS (
     SELECT
         lower(btrim(i.member_email)) AS email,
-        SUM(i.amount_ghs::numeric) FILTER (
-            WHERE btrim(i.month) = '2025-01'
+        SUM(i.total_amount_ghs) FILTER (
+            WHERE i.billing_month = DATE '2025-01-01'
         ) AS january_revenue_ghs,
-        SUM(i.amount_ghs::numeric) FILTER (
-            WHERE btrim(i.month) = '2025-02'
+        SUM(i.total_amount_ghs) FILTER (
+            WHERE i.billing_month = DATE '2025-02-01'
         ) AS february_revenue_ghs
-    FROM staging.invoices_raw i
-    WHERE upper(btrim(i.status)) IN ('ISSUED', 'PAID')
-      AND btrim(i.month) IN ('2025-01', '2025-02')
+    FROM invoice i
+    WHERE i.status IN ('ISSUED', 'PAID')
+      AND i.billing_month IN (DATE '2025-01-01', DATE '2025-02-01')
     GROUP BY lower(btrim(i.member_email))
 )
 SELECT
     m.member_id,
-    COALESCE(m.full_name, '[unmatched staging invoice]') AS member_name,
+    COALESCE(m.full_name, '[unmatched invoice email]') AS member_name,
     COALESCE(m.email, r.email) AS member_email,
     COALESCE(r.january_revenue_ghs, 0) AS january_revenue_ghs,
     COALESCE(r.february_revenue_ghs, 0) AS february_revenue_ghs,
     COALESCE(r.january_revenue_ghs, 0)
         + COALESCE(r.february_revenue_ghs, 0) AS two_month_revenue_ghs
 FROM member m
-FULL JOIN staged_revenue r ON lower(m.email) = r.email
+FULL JOIN invoice_revenue r ON lower(btrim(m.email)) = r.email
 ORDER BY two_month_revenue_ghs DESC, member_name;
 
--- Report staged invoice emails that have no matching member profile.
+-- Report invoice emails that have no matching member profile.
 SELECT DISTINCT
     i.member_email,
     'No matching member profile in bookings data' AS issue
-FROM staging.invoices_raw i
-LEFT JOIN member m
-    ON lower(m.email) = lower(btrim(i.member_email))
-WHERE m.member_id IS NULL
+FROM invoice i
+WHERE i.member_id IS NULL
 ORDER BY i.member_email;
 
--- 4. Compare February room usage with the allowance on the plan active Feb 28.
+-- Business question 3: compare February room usage with the plan active Feb 28.
 -- No proration is assumed for plan changes during February (see MODEL.md).
 
 WITH plan_on_february_28 AS (
@@ -166,23 +231,44 @@ LEFT JOIN member_monthly_room_usage u
 WHERE COALESCE(u.room_hours_used, 0) < pph.included_room_hours
 ORDER BY unused_room_hours DESC, m.full_name;
 
--- 5. Show Zainab's source totals and statuses; reconstruction awaits issue
--- times and charge details.
+-- Business question 4: compare Zainab's monthly invoice totals with their
+-- plan history and the full monthly fee of the plan active at month-end.
 
 SELECT
-    i.invoice_no,
-    i.member_email,
-    i.month AS billing_month,
-    i.status,
-    i.amount_ghs::numeric AS source_amount_ghs,
-    'Reconstruction pending: source has no issue time or charge details'
-        AS reconstruction_status
-FROM staging.invoices_raw i
-WHERE lower(btrim(i.member_email)) = 'zainab@sahelfoods.com'
-  AND btrim(i.month) IN ('2025-01', '2025-02')
-ORDER BY i.month;
+    invoice_no,
+    member_email,
+    to_char(billing_month, 'YYYY-MM') AS billing_month,
+    status,
+    plans,
+    monthly_plan_fee_ghs,
+    total_amount_ghs AS invoice_total_ghs,
+    total_amount_ghs - monthly_plan_fee_ghs AS difference_from_plan_fee_ghs,
+    CASE
+        WHEN monthly_plan_fee_ghs IS NULL
+            THEN 'No member plan price available for billing month'
+        WHEN total_amount_ghs = monthly_plan_fee_ghs
+            THEN 'Invoice total matches the month-end plan fee'
+        ELSE 'Invoice total differs from the month-end plan fee'
+    END AS reconciliation
+FROM invoice_monthly_details
+WHERE lower(btrim(member_email)) = 'zainab@sahelfoods.com'
+  AND billing_month IN (DATE '2025-01-01', DATE '2025-02-01')
+ORDER BY billing_month;
 
--- 6. Find Bright's plan on 2025-01-10 from member-plan history.
+-- Show the plans held during each invoice month and the fee selected at month-end.
+
+SELECT
+    invoice_no,
+    member_email,
+    to_char(billing_month, 'YYYY-MM') AS billing_month,
+    plans,
+    monthly_plan_fee_ghs,
+    total_amount_ghs,
+    status
+FROM invoice_monthly_details
+ORDER BY billing_month, member_email;
+
+-- Business question 5: find Bright's plan on 2025-01-10 from member-plan history.
 
 SELECT
     m.full_name,
@@ -200,7 +286,7 @@ WHERE m.email = 'bright@voltalabs.com'
   AND mph.valid_from <= DATE '2025-01-10'
   AND (mph.valid_to IS NULL OR mph.valid_to > DATE '2025-01-10');
 
--- 7. Report the source booking conflict from staging before final loading.
+-- Validation: report the conflicting source bookings before final loading.
 
 SELECT
     resource_name,

@@ -1,13 +1,22 @@
 /*
  Run once after schema.sql and load_csv_staging.sql, from the project root.
  This seeds verified rows into an empty normalized schema. Conflicting bookings
- are reported and skipped; invoices remain staged until issue times and lines
- are available.
+ are reported and skipped; monthly invoices are loaded from invoices.csv.
 */
 
 \set ON_ERROR_STOP on
 
 BEGIN;
+
+CREATE TEMP TABLE seed_invoices_source (
+    invoice_no   text,
+    member_email text,
+    month        text,
+    amount_ghs   numeric(12,2),
+    status       text
+) ON COMMIT DROP;
+
+\copy seed_invoices_source (invoice_no, member_email, month, amount_ghs, status) FROM 'data\invoices.csv' WITH (FORMAT csv, HEADER true, NULL '')
 
 DO $$
 BEGIN
@@ -119,6 +128,43 @@ BEGIN
     ) THEN
         RAISE EXCEPTION
             'A plan-change row references a plan missing from plans staging';
+    END IF;
+END;
+$$;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM seed_invoices_source) THEN
+        RAISE EXCEPTION 'No invoice rows were loaded from invoices.csv';
+    END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM seed_invoices_source
+        WHERE NULLIF(btrim(invoice_no), '') IS NULL
+           OR NULLIF(btrim(member_email), '') IS NULL
+           OR NULLIF(btrim(month), '') IS NULL
+           OR btrim(month) !~ '^[0-9]{4}-(0[1-9]|1[0-2])$'
+           OR amount_ghs IS NULL
+           OR amount_ghs < 0
+           OR NULLIF(btrim(status), '') IS NULL
+           OR upper(btrim(status)) NOT IN ('ISSUED', 'PAID')
+    ) THEN
+        RAISE EXCEPTION 'An invoice source row has invalid monthly invoice data';
+    END IF;
+
+    IF EXISTS (
+        SELECT invoice_no
+        FROM seed_invoices_source
+        GROUP BY invoice_no
+        HAVING COUNT(*) > 1
+    ) OR EXISTS (
+        SELECT lower(btrim(member_email)), month
+        FROM seed_invoices_source
+        GROUP BY lower(btrim(member_email)), month
+        HAVING COUNT(*) > 1
+    ) THEN
+        RAISE EXCEPTION 'Invoice numbers and member billing months must be unique';
     END IF;
 END;
 $$;
@@ -271,6 +317,7 @@ SELECT
 FROM member_snapshot snapshot
 LEFT JOIN latest_before_start prior ON prior.email = snapshot.email
 LEFT JOIN first_after_start first_change ON first_change.email = snapshot.email
+-- A Jan 1 change is inserted as the first effective period below; it needs no baseline row.
 WHERE first_change.email IS NULL
    OR first_change.changed_on > DATE '2025-01-01';
 
@@ -306,6 +353,122 @@ JOIN plan ON plan.plan_name = pc.new_plan
 JOIN plan_version ON plan_version.plan_id = plan.plan_id
 WHERE pc.changed_on >= DATE '2025-01-01';
 
+CREATE TEMP TABLE seed_invoice_plan_refs ON COMMIT DROP AS
+WITH invoice_months AS (
+    SELECT
+        source.invoice_no,
+        source.member_email,
+        source.amount_ghs,
+        (btrim(source.month) || '-01')::date AS billing_month,
+        ((btrim(source.month) || '-01')::date + INTERVAL '1 month')::date - 1
+            AS month_end_date
+    FROM seed_invoices_source source
+),
+month_end_plan_prices AS (
+    SELECT
+        invoice.invoice_no,
+        price.plan_price_history_id,
+        price.monthly_fee_ghs
+    FROM invoice_months invoice
+    JOIN member
+      ON lower(btrim(member.email)) = lower(btrim(invoice.member_email))
+    JOIN member_plan_history member_plan
+      ON member_plan.member_id = member.member_id
+     AND member_plan.valid_from <= invoice.month_end_date
+     AND (member_plan.valid_to IS NULL OR member_plan.valid_to > invoice.month_end_date)
+    JOIN plan_version version
+      ON version.plan_version_id = member_plan.plan_version_id
+     AND version.valid_from <= invoice.month_end_date
+     AND (version.valid_to IS NULL OR version.valid_to > invoice.month_end_date)
+    JOIN plan_price_history price
+      ON price.plan_version_id = member_plan.plan_version_id
+     AND price.valid_from <= invoice.month_end_date
+     AND (price.valid_to IS NULL OR price.valid_to > invoice.month_end_date)
+)
+SELECT invoice_no, plan_price_history_id, monthly_fee_ghs
+FROM month_end_plan_prices;
+
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM seed_invoices_source source
+        JOIN member
+          ON lower(btrim(member.email)) = lower(btrim(source.member_email))
+        LEFT JOIN seed_invoice_plan_refs plan_ref
+          ON plan_ref.invoice_no = source.invoice_no
+        WHERE plan_ref.plan_price_history_id IS NULL
+    ) THEN
+        RAISE EXCEPTION
+            'No plan price applies to a matched member at the end of the invoice billing month';
+    END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM seed_invoices_source source
+        JOIN member
+          ON lower(btrim(member.email)) = lower(btrim(source.member_email))
+        JOIN seed_invoice_plan_refs plan_ref
+          ON plan_ref.invoice_no = source.invoice_no
+        WHERE source.amount_ghs <> plan_ref.monthly_fee_ghs
+    ) THEN
+        RAISE EXCEPTION
+            'A source invoice total differs from the member plan fee at billing-month end';
+    END IF;
+END;
+$$;
+
+INSERT INTO invoice (
+    invoice_no,
+    member_id,
+    member_email,
+    billing_month,
+    plan_price_history_id_for_month,
+    total_amount_ghs,
+    status
+)
+SELECT
+    source.invoice_no,
+    member.member_id,
+    lower(btrim(source.member_email)),
+    (btrim(source.month) || '-01')::date,
+    plan_ref.plan_price_history_id,
+    COALESCE(plan_ref.monthly_fee_ghs, source.amount_ghs),
+    'DRAFT'::invoice_status
+FROM seed_invoices_source source
+LEFT JOIN member
+  ON lower(btrim(member.email)) = lower(btrim(source.member_email))
+LEFT JOIN seed_invoice_plan_refs plan_ref
+  ON plan_ref.invoice_no = source.invoice_no;
+
+INSERT INTO invoice_line (
+    invoice_id,
+    line_type,
+    description,
+    quantity,
+    unit_price_ghs
+)
+SELECT
+    invoice.invoice_id,
+    'MONTHLY_PLAN_FEE',
+    'Monthly plan fee for ' || to_char(invoice.billing_month, 'YYYY-MM'),
+    1,
+    invoice.total_amount_ghs
+FROM invoice
+JOIN seed_invoices_source source
+  ON source.invoice_no = invoice.invoice_no;
+
+UPDATE invoice
+SET status = 'ISSUED'
+FROM seed_invoices_source source
+WHERE source.invoice_no = invoice.invoice_no;
+
+UPDATE invoice
+SET status = 'PAID'
+FROM seed_invoices_source source
+WHERE source.invoice_no = invoice.invoice_no
+  AND upper(btrim(source.status)) = 'PAID';
+
 INSERT INTO resource (resource_name, resource_type)
 SELECT DISTINCT
     btrim(resource_name),
@@ -329,6 +492,27 @@ WHERE NOT EXISTS (
       AND duplicate.resource_name = btrim(source.resource_name)
       AND duplicate.hour_starting = source.hour_starting::timestamp
 );
+
+DO $$
+DECLARE
+    skipped_booking_rows bigint;
+    normalized_invoice_rows bigint;
+BEGIN
+    SELECT COUNT(*)
+    INTO skipped_booking_rows
+    FROM staging.bookings_raw source
+    JOIN seed_duplicate_slots duplicate
+      ON duplicate.resource_type = upper(btrim(source.resource_type))
+     AND duplicate.resource_name = btrim(source.resource_name)
+     AND duplicate.hour_starting = source.hour_starting::timestamp;
+
+    SELECT COUNT(*) INTO normalized_invoice_rows
+    FROM invoice;
+
+    RAISE NOTICE 'Seed complete: % conflicting booking rows skipped; % monthly invoices normalized.',
+        skipped_booking_rows, normalized_invoice_rows;
+END;
+$$;
 
 SELECT
     'members' AS seeded_entity,
@@ -359,15 +543,5 @@ JOIN seed_duplicate_slots duplicate
  AND duplicate.resource_name = btrim(source.resource_name)
  AND duplicate.hour_starting = source.hour_starting::timestamp
 ORDER BY source.booking_id;
-
-SELECT
-    invoice_no,
-    member_email,
-    month,
-    amount_ghs,
-    status,
-    'Kept in staging: issue time and charge details are not in the source' AS reason
-FROM staging.invoices_raw
-ORDER BY invoice_no;
 
 COMMIT;
