@@ -2,26 +2,26 @@ package com.thehub.coworking.dao;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.Properties;
 
-final class Database {
+public final class Database {
     private static final String DEFAULT_URL = "jdbc:postgresql://localhost:5432/labdb";
     private static final Path DOT_ENV_PATH = Path.of(".env");
 
     private Database() {
     }
 
-    static Connection open() throws SQLException {
+    public static Connection open() throws SQLException {
         Properties fileSettings = loadDotEnv();
         String password = setting("HUB_DB_PASSWORD", null, fileSettings);
         if (password == null || password.isBlank()) {
             throw new IllegalStateException(
-                    "Set HUB_DB_PASSWORD in the environment or project-root .env file"
+                    "Set HUB_DB_PASSWORD in the project-root .env file"
             );
         }
 
@@ -33,10 +33,7 @@ final class Database {
     }
 
     private static String setting(String name, String defaultValue, Properties fileSettings) {
-        String value = System.getenv(name);
-        if (value == null || value.isBlank()) {
-            value = fileSettings.getProperty(name);
-        }
+        String value = fileSettings.getProperty(name);
         return value == null || value.isBlank() ? defaultValue : value;
     }
 
@@ -50,7 +47,11 @@ final class Database {
             settings.load(input);
             return settings;
         } catch (IOException exception) {
-            throw new IllegalStateException("Could not read the project-root .env file", exception);
+            throw new IllegalStateException(
+                    "Could not read the project-root .env file at "
+                            + DOT_ENV_PATH.toAbsolutePath().normalize(),
+                    exception
+            );
         }
     }
 }
