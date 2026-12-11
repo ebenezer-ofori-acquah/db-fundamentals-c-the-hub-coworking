@@ -1,39 +1,39 @@
-# The Hub Coworking: Data and Business Questions
+# The Hub Coworking Database
 
-Starter materials for the **Database Fundamentals** applied lab. Read the lab brief
-alongside these files; it explains the business and how your work is assessed.
-There is no starter code: you design and build the database from the brief.
+PostgreSQL database foundation for The Hub Coworking. The project includes the
+business model and design decisions, a constrained normalized schema, CSV
+staging and seed scripts, business-question queries, and plain-Java JDBC DAOs
+for companies and members.
 
-## What you are given
+## Project files
 
-- `data/bookings.csv`, `data/invoices.csv`, `data/plans.csv`, `data/plan_changes.csv`: today's records.
-- `BUSINESS_QUESTIONS.md`: the questions your database and SQL must answer, and the
-  rule it must enforce. Your schema and queries are checked against it.
+- `MODEL.md` — conceptual and logical ERDs, design rationale, and ambiguity log.
+- `BUSINESS_QUESTIONS.md` — reporting requirements and supplied business data.
+- `data/` — source CSV exports.
+- `sql/schema.sql` — normalized tables, relationships, constraints, and audit.
+- `sql/load_csv_staging.sql` — loads source CSV rows into raw staging tables.
+- `sql/seed_normalized.sql` — transfers verified staging records into normalized
+  tables.
+- `sql/business_questions.sql` — reporting queries and source-data checks.
+- `java/` — JDBC DAOs and runnable CRUD demo for `company` and `member`.
 
-The files are exports from how the business keeps its records today. They are messy
-on purpose. Read them before you design anything: they show what goes wrong when the
-data lives this way.
+## PostgreSQL setup and data load
 
-## Setting up PostgreSQL
+The local Docker setup uses a container named `postgres`, the PostgreSQL user
+`postgres`, and password `lab`. Run this only when creating the container:
 
-The lab uses **PostgreSQL**. The quickest setup is Docker:
-
-```bash
+```powershell
 docker run --name postgres -e POSTGRES_PASSWORD=lab -p 5432:5432 -d postgres:17
 ```
 
-Then connect with pgAdmin or psql to `localhost:5432`, using user `postgres`
-and password `lab`. The container is named `postgres`; its default database is
-also named `postgres`. Create the project database named `labdb` before running
-the schema:
+Create the project database once:
 
 ```powershell
 psql -h localhost -p 5432 -U postgres -d postgres -c "CREATE DATABASE labdb;"
 ```
 
-From the project root, run the schema once on the empty `labdb` database, then
-load the CSV files into raw staging tables and seed the verified records into
-the normalized tables:
+From the project root, run the schema on an empty `labdb`, load the raw CSVs,
+then seed the verified data:
 
 ```powershell
 psql -h localhost -p 5432 -U postgres -d labdb -v ON_ERROR_STOP=1 -f sql\schema.sql
@@ -41,27 +41,48 @@ psql -h localhost -p 5432 -U postgres -d labdb -v ON_ERROR_STOP=1 -f sql\load_cs
 psql -h localhost -p 5432 -U postgres -d labdb -v ON_ERROR_STOP=1 -f sql\seed_normalized.sql
 ```
 
-The staging loader uses psql's `\copy` and clears its raw staging tables before
-reloading. The seed script imports companies, members, notes, plans, price and
-membership history, resources, and non-conflicting bookings. It reports and
-skips the known duplicate booking slot until it is resolved. Invoice rows stay
-in staging because the source has no issue timestamps or charge details; the
-script does not invent either. Run the seed once, after staging is loaded, on a
-fresh schema.
+The staging loader clears and reloads the raw staging tables. The seed script
+is intended to run once on a fresh normalized schema. It imports verified
+companies, members, notes, plans, plan and price history, resources, and
+non-conflicting bookings.
 
-This setup connects as the PostgreSQL user `postgres`, so booking and price
-audit records identify the actor as `postgres`.
+The two bookings for Room A at `2025-02-20 11:00` remain in staging and are
+reported rather than silently choosing a winner. Invoice rows also remain in
+staging: the supplied invoice CSV has no issue timestamps or charge details,
+so the project does not invent them. Revenue is reported from the staged
+invoice totals; invoice reconstruction is explicitly pending those missing
+facts. The staged invoice whose email has no matching booking profile is
+included in the revenue report and reported separately.
 
-## What you hand in
+Run the business queries after loading:
 
-See the lab brief for the full list. In short:
+```powershell
+psql -h localhost -p 5432 -U postgres -d labdb -v ON_ERROR_STOP=1 -f sql\business_questions.sql
+```
 
-1. **MODEL.md**, committed before you write any schema: your draft ERD and your
-   ambiguity log. Your reviewer reads it, and when it was committed, in the live review.
-2. Your schema (DDL) and seed-data scripts, including `sql\seed_normalized.sql`.
-   Your constraints must make a double-booked room or desk impossible.
-3. Your SQL answers to every question in `BUSINESS_QUESTIONS.md`, each with a one-line note.
-4. A Java data-access layer over JDBC for two of your entities, with full create, read,
-   update and delete and a small runnable demo. Every query must use parameters: never
-   build SQL by pasting values into a string.
-5. Your design rationale and one improvement beyond the brief.
+## JDBC demo
+
+The Java 17 demo uses parameterized JDBC DAOs for `company` and `member`. It
+requires Java 17 and Maven, a running PostgreSQL server with the schema loaded,
+and a project-root `.env` file containing the local JDBC connection settings.
+The `.env` file is git-ignored; do not commit it. Operating-system environment
+variables override values from `.env`.
+
+From PowerShell in the project root, run:
+
+```powershell
+mvn -f java\pom.xml compile exec:java
+```
+
+The demo creates, reads, updates, and deletes uniquely named company and
+member rows, then removes its rows when it finishes.
+
+## Current status
+
+- **Implemented:** ERDs and ambiguity log; normalized PostgreSQL schema,
+  constraints, and audit; raw CSV staging and normalized seed; business
+  reporting queries; JDBC CRUD and runnable demo.
+- **Known data limitation:** invoice reconstruction awaits issue times and
+  charge details from the business.
+- **Still to do:** implement and justify one improvement beyond the original
+  brief.

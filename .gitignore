@@ -1,5 +1,7 @@
 *.db
 *.sqlite
+/.env
 .idea/
 .vscode/
 .DS_Store
+/java/target/
