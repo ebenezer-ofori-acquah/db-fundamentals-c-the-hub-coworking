@@ -14,8 +14,6 @@ for companies and members.
 - `sql/load_csv_staging.sql` — loads source CSV rows into raw staging tables.
 - `sql/seed_normalized.sql` — transfers verified staging records into normalized
   tables.
-- `sql/create_member_monthly_room_usage_view.sql` — installs or updates the
-  reusable monthly room-usage view on an existing database.
 - `sql/business_questions.sql` — reporting queries and source-data checks.
 - `java/` — JDBC DAOs and runnable CRUD demo for `company` and `member`.
 
@@ -55,13 +53,6 @@ so the project does not invent them. Revenue is reported from the staged
 invoice totals; invoice reconstruction is explicitly pending those missing
 facts. The staged invoice whose email has no matching booking profile is
 included in the revenue report and reported separately.
-
-The schema creates `member_monthly_room_usage` on a fresh database. If you
-already created `labdb` before adding this feature, install the view once:
-
-```powershell
-psql -h localhost -p 5432 -U postgres -d labdb -v ON_ERROR_STOP=1 -f sql\create_member_monthly_room_usage_view.sql
-```
 
 Run the business queries after loading:
 
