@@ -1,5 +1,4 @@
--- Run from the project root with psql. This loads raw CSV rows into staging,
--- clears staging tables first, and reports duplicate resource-hour bookings.
+-- Run from the project root. Reloading clears raw staging and reports duplicate slots.
 \set ON_ERROR_STOP on
 
 BEGIN;

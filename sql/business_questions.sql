@@ -23,8 +23,6 @@ GROUP BY resource_id, hour_starting
 HAVING COUNT(*) > 1
 ORDER BY hour_starting, resource_id;
 
--- A healthy final table should return no rows from the previous query.
-
 -- 1c. Check for bookings that are not whole-hour bookings.
 SELECT booking_id, hour_starting
 FROM booking
@@ -47,19 +45,8 @@ JOIN member m ON m.member_id = mph.member_id
 WHERE m.email = 'zainab@sahelfoods.com'
 ORDER BY mph.valid_from;
 
-/* -------------------------------------------------------------------------
- 2. How well is each room used in February 2025?
- -------------------------------------------------------------------------
-
- Business rule from the brief:
- - every listed room is available on weekdays;
- - available hours are 09:00 through 17:00;
- - each booking row represents one hour;
- - rooms with no bookings must still appear.
-
- The query creates the 2025 weekday/hour calendar first. It then left joins
- bookings. The LEFT JOIN is what keeps unused rooms in the result.
-*/
+-- 2. Room utilization: count weekday booking starts from 09:00 through 16:00.
+-- The LEFT JOIN keeps rooms with no bookings in the result.
 
 WITH february_weekdays AS (
     SELECT day::date
@@ -102,14 +89,8 @@ SELECT
 FROM room_usage
 ORDER BY resource_name;
 
-/* -------------------------------------------------------------------------
- 3. How much revenue does each member bring in January and February?
- -------------------------------------------------------------------------
-
- Use staged source totals because invoice rows are not yet normalized. The
- FULL JOIN keeps members with no invoices and staged invoices with no profile.
- Draft and void rows are not counted as revenue.
-*/
+-- 3. Sum staged ISSUED/PAID amounts; retain members without invoices and
+-- unmatched invoice emails.
 
 WITH staged_revenue AS (
     SELECT
@@ -147,19 +128,8 @@ LEFT JOIN member m
 WHERE m.member_id IS NULL
 ORDER BY i.member_email;
 
-/* -------------------------------------------------------------------------
- 4. Which members used fewer room hours than their plan included?
- -------------------------------------------------------------------------
-
- Assumption recorded in MODEL.md:
- - compare February usage with the plan version active on 2025-02-28;
- - only ROOM bookings count against included_room_hours;
- - cancelled bookings do not count.
-
- The chosen rule does not prorate an allowance when a plan changes during
- February. A different business policy would require updating MODEL.md and
- changing this query.
-*/
+-- 4. Compare February room usage with the allowance on the plan active Feb 28.
+-- No proration is assumed for plan changes during February (see MODEL.md).
 
 WITH february_room_usage AS (
     SELECT
@@ -207,14 +177,8 @@ LEFT JOIN february_room_usage u
 WHERE COALESCE(u.room_hours_used, 0) < pph.included_room_hours
 ORDER BY unused_room_hours DESC, m.full_name;
 
-/* -------------------------------------------------------------------------
- 5. Show Zainab's source invoice totals while reconstruction is pending
- -------------------------------------------------------------------------
-
- The source provides totals and statuses, but not issue times or charge
- details. This report preserves the known facts without claiming to explain
- how either total was calculated.
-*/
+-- 5. Show Zainab's source totals and statuses; reconstruction awaits issue
+-- times and charge details.
 
 SELECT
     i.invoice_no,
@@ -229,13 +193,7 @@ WHERE lower(btrim(i.member_email)) = 'zainab@sahelfoods.com'
   AND btrim(i.month) IN ('2025-01', '2025-02')
 ORDER BY i.month;
 
-/* -------------------------------------------------------------------------
- 6. Which plan was Bright Asare on 2025-01-10?
- -------------------------------------------------------------------------
-
- The date-range condition is the important part. It uses history rather than
- the current plan copied into bookings.csv.
-*/
+-- 6. Find Bright's plan on 2025-01-10 from member-plan history.
 
 SELECT
     m.full_name,
@@ -253,13 +211,7 @@ WHERE m.email = 'bright@voltalabs.com'
   AND mph.valid_from <= DATE '2025-01-10'
   AND (mph.valid_to IS NULL OR mph.valid_to > DATE '2025-01-10');
 
-/* -------------------------------------------------------------------------
- 7. Find the supplied double-booked room before final loading
- -------------------------------------------------------------------------
-
- If the CSV is still in a staging table, use this version. The staging table
- keeps the bad source row visible while the final booking table stays clean.
-*/
+-- 7. Report the source booking conflict from staging before final loading.
 
 SELECT
     resource_name,
@@ -273,22 +225,3 @@ GROUP BY resource_name, resource_type, hour_starting
 HAVING COUNT(*) > 1
 ORDER BY hour_starting, resource_name;
 
-/* -------------------------------------------------------------------------
- 8. A small query-test checklist
- -------------------------------------------------------------------------
-
- Run each query with these test cases:
-
- - a room with bookings;
- - a room with no bookings;
- - a member with no invoice;
- - a member with no room bookings;
- - a member whose plan changed;
- - staged invoice totals for January and February while reconstruction is pending;
- - a staged invoice email without a matching member profile;
- - the known duplicate resource-hour row in the staging table.
-
- A query is not finished only because it returns rows. Check that it returns
- the right rows, includes required zero-activity records, and fails or reports
- invalid data when the business rule is violated.
-*/

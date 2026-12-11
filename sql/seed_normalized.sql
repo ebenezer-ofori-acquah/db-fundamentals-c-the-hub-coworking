@@ -1,10 +1,8 @@
 /*
- Load verified source data from staging into the normalized tables.
-
- Run after schema.sql and load_csv_staging.sql, from the project root.
- This is a one-time seed for an empty normalized schema. The source does not
- provide invoice issue times or line details, so invoices remain in staging.
- Conflicting active bookings are reported and skipped until resolved.
+ Run once after schema.sql and load_csv_staging.sql, from the project root.
+ This seeds verified rows into an empty normalized schema. Conflicting bookings
+ are reported and skipped; invoices remain staged until issue times and lines
+ are available.
 */
 
 \set ON_ERROR_STOP on

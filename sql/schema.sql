@@ -13,23 +13,14 @@ BEGIN;
 /* daterange exclusion constraints need GiST support for equality on bigint. */
 CREATE EXTENSION IF NOT EXISTS btree_gist;
 
-/* -------------------------------------------------------------------------
-   1. Controlled values
-   -------------------------------------------------------------------------
-   CHECK constraints could also be used. Enums make invalid status/type values
-   fail at the database boundary. Plan names remain data in the plan table so
-   adding a new plan does not require a type change.
-*/
+-- 1. Controlled values. Plan names remain data; statuses and types use enums.
 
 CREATE TYPE plan_type AS ENUM ('PHYSICAL', 'VIRTUAL');
 CREATE TYPE resource_type AS ENUM ('ROOM', 'DESK');
 CREATE TYPE booking_status AS ENUM ('ACTIVE', 'CANCELLED');
 CREATE TYPE invoice_status AS ENUM ('DRAFT', 'ISSUED', 'PAID', 'VOID');
 
-/* -------------------------------------------------------------------------
-   2. Company and member
-   -------------------------------------------------------------------------
-*/
+-- 2. Company and member
 
 CREATE TABLE company (
     company_id   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -84,10 +75,7 @@ CREATE TABLE company_note (
     CONSTRAINT ck_company_note_created_by_not_blank CHECK (btrim(created_by) <> '')
 );
 
-/* -------------------------------------------------------------------------
-   3. Plans, versions, prices, and entitlements
-   -------------------------------------------------------------------------
-*/
+-- 3. Plans, versions, prices, and entitlements
 
 CREATE TABLE plan (
     plan_id   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -377,10 +365,7 @@ CREATE TRIGGER trg_prevent_referenced_plan_version_change
     FOR EACH ROW
     EXECUTE FUNCTION prevent_referenced_plan_version_change();
 
-/* -------------------------------------------------------------------------
-   4. Bookable resources and bookings
-   -------------------------------------------------------------------------
-*/
+-- 4. Bookable resources and bookings
 
 CREATE TABLE resource (
     resource_id   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -411,11 +396,7 @@ CREATE TABLE booking (
     )
 );
 
-/*
- The business rule is about active bookings. Cancelled rows remain as history,
- but no longer occupy the resource-hour. This index prevents the second active
- booking at the database level.
-*/
+-- Cancelled bookings remain in history but release the resource-hour.
 CREATE UNIQUE INDEX uq_active_resource_hour
     ON booking (resource_id, hour_starting)
     WHERE status = 'ACTIVE';
@@ -437,10 +418,7 @@ CREATE TABLE booking_history (
     CONSTRAINT ck_booking_history_changed_by_not_blank CHECK (btrim(changed_by) <> '')
 );
 
-/*
- Audit records use PostgreSQL's authenticated login identity. Use individual
- database logins for staff; a shared login identifies only the shared account.
-*/
+-- Audit actors use session_user; a shared login identifies only that account.
 CREATE FUNCTION write_booking_history()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -502,10 +480,7 @@ CREATE TRIGGER trg_prevent_plan_price_audit_mutation
     FOR EACH ROW
     EXECUTE FUNCTION prevent_audit_record_mutation();
 
-/* -------------------------------------------------------------------------
-   5. Invoices and invoice lines
-   -------------------------------------------------------------------------
-*/
+-- 5. Invoices and invoice lines
 
 -- Restrict deletion to preserve invoice history and its member, company, and plan references.
 CREATE TABLE invoice (
