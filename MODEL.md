@@ -1,3 +1,4 @@
+MODEL.md
 # The Hub Coworking data model and design decisions
 
 ## 1. Purpose of this document
@@ -29,7 +30,7 @@ resource_type = ROOM or DESK
 
 A booking refers to one resource. This gives one booking rule for both rooms and desks:
 
-Each active booking reserves one resource for one hour. The database must prevent another active booking for that same resource and hour. A cancelled booking remains in the history but does not prevent the hour from being booked again. The exact PostgreSQL constraint or index definition will be specified in the SQL scripts.
+Each active booking reserves one resource for one hour. The database prevents another active booking for that same resource and hour. A cancelled booking remains in the history but does not prevent the hour from being booked again. `sql/schema.sql` enforces this with a partial unique index.
 
 This is simpler than having separate room-booking and desk-booking tables.
 
@@ -46,6 +47,7 @@ erDiagram
     PLAN ||--o{ PLAN_VERSION : has
     PLAN_VERSION ||--o{ MEMBER_PLAN_HISTORY : assigned_to
     PLAN_VERSION ||--o{ PLAN_PRICE_HISTORY : has
+    PLAN_PRICE_HISTORY ||--o{ PLAN_PRICE_HISTORY_AUDIT : changes_logged
     PLAN_VERSION ||--o{ PLAN_ENTITLEMENT : provides
 
     MEMBER ||--o{ BOOKING : makes
@@ -54,6 +56,7 @@ erDiagram
 
     MEMBER ||--o{ INVOICE : receives
     COMPANY o|--o{ INVOICE : may_be_billed
+    PLAN_PRICE_HISTORY ||--o{ INVOICE : used_at_issue
     INVOICE ||--o{ INVOICE_LINE : contains
     BOOKING o|--o{ INVOICE_LINE : may_be_charged_on
 ```
@@ -66,16 +69,17 @@ erDiagram
 - **Plan version** stores a version of the plan package. It can change the plan definition without changing the plan identity.
 - **Member plan history** stores the plan version that applied to a member during a date range.
 - **Plan price history** stores price periods for one plan version.
+- **Plan price history audit** records who changed a price-history row and when.
 - **Plan entitlement** stores what a plan version provides, including future virtual-office features.
 - **Resource** stores a bookable room or desk.
 - **Booking** stores one resource booked for one whole hour.
 - **Booking history** records changes to bookings and the actor and time of each change.
-- **Invoice** stores a monthly bill for one member, an optional company bill-to recipient, and its issue-time plan and price snapshot.
+- **Invoice** stores a monthly bill for one member, an optional company bill-to recipient, and a reference to the plan price that applied when it was issued.
 - **Invoice line** stores the individual charge components of an invoice.
 
 ## 4. Logical ERD
 
-The logical ERD adds keys, important attributes, and the main relationships.
+The logical ERD adds keys, important attributes, and the main relationships. In the schema, `member.email` is unique case-insensitively.
 
 ```mermaid
 erDiagram
@@ -90,15 +94,13 @@ erDiagram
         bigint company_id FK
         text full_name
         text email UK
-        boolean active
         timestamptz created_at
     }
 
     PLAN {
         bigint plan_id PK
         text plan_name UK
-        text plan_type
-        boolean active
+        plan_type plan_type
     }
 
     PLAN_VERSION {
@@ -107,7 +109,6 @@ erDiagram
         text version_name
         date valid_from
         date valid_to
-        boolean active
     }
 
     MEMBER_PLAN_HISTORY {
@@ -128,6 +129,14 @@ erDiagram
         numeric monthly_fee_ghs
         integer included_room_hours
         numeric extra_room_hour_ghs
+    }
+
+    PLAN_PRICE_HISTORY_AUDIT {
+        bigint plan_price_history_audit_id PK
+        bigint plan_price_history_id FK
+        text action
+        jsonb old_values
+        jsonb new_values
         text changed_by
         timestamptz changed_at
     }
@@ -143,8 +152,7 @@ erDiagram
     RESOURCE {
         bigint resource_id PK
         text resource_name UK
-        text resource_type
-        text status
+        resource_type resource_type
         timestamptz created_at
     }
 
@@ -153,11 +161,7 @@ erDiagram
         bigint member_id FK
         bigint resource_id FK
         timestamp hour_starting
-        text status
-        text created_by
-        timestamptz created_at
-        text updated_by
-        timestamptz updated_at
+        booking_status status
     }
 
     BOOKING_HISTORY {
@@ -176,14 +180,9 @@ erDiagram
         bigint member_id FK
         bigint bill_to_company_id FK
         date billing_month
-        bigint plan_version_id_at_issue FK
-        text plan_name_at_issue
-        text plan_type_at_issue
-        numeric monthly_fee_at_issue
-        integer included_room_hours_at_issue
-        numeric extra_room_hour_ghs_at_issue
+        bigint plan_price_history_id_at_issue FK
         numeric total_amount_ghs
-        text status
+        invoice_status status
         timestamptz issued_at
     }
 
@@ -223,12 +222,14 @@ erDiagram
     PLAN ||--o{ PLAN_VERSION : has
     PLAN_VERSION ||--o{ MEMBER_PLAN_HISTORY : used_in
     PLAN_VERSION ||--o{ PLAN_PRICE_HISTORY : has
+    PLAN_PRICE_HISTORY ||--o{ PLAN_PRICE_HISTORY_AUDIT : logs_changes
     PLAN_VERSION ||--o{ PLAN_ENTITLEMENT : provides
     MEMBER ||--o{ BOOKING : makes
     RESOURCE ||--o{ BOOKING : receives
     BOOKING ||--o{ BOOKING_HISTORY : changes
     MEMBER ||--o{ INVOICE : receives
     COMPANY o|--o{ INVOICE : may_be_billed
+    PLAN_PRICE_HISTORY ||--o{ INVOICE : used_at_issue
     INVOICE ||--o{ INVOICE_LINE : contains
     BOOKING o|--o{ INVOICE_LINE : may_reference
     MEMBER ||--o{ MEMBER_NOTE : has
@@ -247,13 +248,14 @@ erDiagram
 9. One resource can have zero or many bookings over time. Each booking refers to exactly one resource.
 10. One booking can have zero or many history records. Each history record refers to exactly one booking.
 11. One member can receive zero or many invoices. Each invoice belongs to exactly one member.
-12. One invoice contains one or many invoice lines. Each invoice line belongs to exactly one invoice.
-13. An invoice line may reference zero or one booking. A booking may be referenced by zero or many lines, although the normal case is one booking linked to one charge line.
+12. A draft invoice may have no lines while it is being prepared; every non-draft invoice has one or more lines. Each invoice line belongs to exactly one invoice.
+13. An invoice line may reference zero or one booking, and any referenced booking must belong to the invoice member. A booking may be referenced by zero or many lines, although the normal case is one booking linked to one charge line.
 14. One member can have zero or many notes. Each member note belongs to exactly one member.
 15. A company can be the bill-to recipient for zero or many invoices. An invoice has zero or one company bill-to recipient.
-16. Every invoice still belongs to exactly one member for the required per-member revenue question.
+16. One price-history row can have zero or many audit records. Each audit record refers to exactly one price-history row.
+17. One price-history row can be referenced by zero or many invoices. Each invoice references exactly one price-history row used when it was issued.
 
-`company_note` is a separate table. This supports multiple notes, note types, and note history without overwriting the previous note. `bill_to_company_id` is separate from `member_id` because the member who books may not be the party receiving the invoice.
+Every invoice belongs to exactly one member, which supports the per-member revenue question. `company_note` is a separate table so a company can have multiple typed notes. `bill_to_company_id` is separate from `member_id` because the member who books may not be the party receiving the invoice.
 
 ## 6. Important constraints
 
@@ -261,11 +263,11 @@ erDiagram
 
 The database must prevent two active bookings for the same resource and hour. A cancelled booking remains in the history but does not reserve the time slot.
 
-The supplied CSV already contains a double-booked room: Room A at 2025-02-20 11:00 for Nii Armah and Zainab Musah. The import will load the raw rows into staging, report the conflict, and quarantine both rows until the business confirms which booking is valid. Do not silently choose a winner. Only resolved rows enter `booking`. The SQL scripts will enforce the uniqueness rule for the resolved rows.
+The supplied CSV already contains a double-booked room: Room A at 2025-02-20 11:00 for Nii Armah and Zainab Musah. The staging loader retains both raw rows and reports the conflict. Do not silently choose a winner; only resolved rows should enter `booking`. The schema enforces uniqueness for active bookings.
 
 ### Date-range history
 
-A member should have no overlapping active plan-history periods. A plan version should also have no overlapping price-history periods. The final PostgreSQL schema should enforce or validate this rule.
+A member should have no overlapping plan-history periods. A plan version should also have no overlapping price-history periods. `sql/schema.sql` enforces both rules with exclusion constraints.
 
 Use half-open date periods: `valid_from` is inclusive and `valid_to` is exclusive. A null `valid_to` means no end date has been recorded; the period is current as of the export snapshot. Queries must use `valid_from <= requested_date AND (valid_to IS NULL OR requested_date < valid_to)`.
 
@@ -283,7 +285,7 @@ Use half-open date periods: `valid_from` is inclusive and `valid_to` is exclusiv
 
 The bookings CSV repeats member name, company, email, and notes on every row. Keeping these values in `booking` would create update anomalies and duplicated data. Moving them to their own tables supports third normal form.
 
-The member note and company note tables store notes separately from the main identity rows. This avoids putting multiple notes into one column and allows notes to have a type, author, and timestamp.
+The member note and company note tables store notes separately from the main identity rows. This avoids putting multiple notes into one column and allows each note to have a type, author, and timestamp.
 
 ### Plan, plan_version, and member_plan_history
 
@@ -293,17 +295,17 @@ The `current_plan` field in the bookings export records the plan shown as curren
 Which plan was Bright Asare on 2025-01-10?
 ```
 
-The row whose half-open date range contains the requested date identifies the plan. The reporting window is 2025-01-01 through 2025-02-28; 2025-01-01 is the start of modeled coverage, not the member's actual start date. At the start of the window, use the `new_plan` from the latest change before 2025-01-01. If there is no earlier change but a change occurs during the window, use that row's `old_plan` at the start of the window. If no changes are recorded, use `current_plan` from the bookings export and assume it remained unchanged during the window. For each change during the window, the old plan applies before `changed_on`, and the new plan applies from that date. These rules assume that `plan_changes` contains every change during the window. The model does not claim plan history before 2025-01-01 unless the source data supports it.
+The row whose half-open date range contains the requested date identifies the plan. History rows cannot be deleted or have their member, plan, or start date changed; an open period can only be closed once. The reporting window is 2025-01-01 through 2025-02-28; 2025-01-01 is the start of modeled coverage, not the member's actual start date. At the start of the window, use the `new_plan` from the latest change before 2025-01-01. If there is no earlier change and the first in-window change is after 2025-01-01, use that row's `old_plan` at the start of the window. A change effective on 2025-01-01 applies from that date. If no changes are recorded, use `current_plan` from the bookings export and assume it remained unchanged during the window. For each change during the window, the old plan applies before `changed_on`, and the new plan applies from that date. These rules assume that `plan_changes` contains every change during the window. The model does not claim plan history before 2025-01-01 unless the source data supports it.
 
 ### Plan_price_history
 
-The plan CSV gives the current plan prices, but prices can change. `plan_price_history` records the monthly fee, included room hours, and extra room-hour price that applied during each period for one `plan_version`. This is separate from `plan_version`: a package version describes the plan definition, while price history records the amounts that applied over time. It also records who changed the price and when.
+The plan CSV gives the current plan prices, but prices can change. `plan_price_history` records the monthly fee, included room hours, and extra room-hour price that applied during each period for one `plan_version`. This is separate from `plan_version`: a package version describes the plan definition, while price history records the amounts that applied over time. `plan_price_history_audit` records who changed a price-history row and when.
 
 This makes old billing calculations explainable without changing the current plan record.
 
 ### Plan_entitlement
 
-The supplied `plans.csv` records plan prices and included room hours, but not virtual-office entitlements. The brief says the business plans to introduce a virtual-office membership with a business address and mail handling but no physical desk.
+The supplied `plans.csv` records plan prices and included room hours, but not plan types or virtual-office entitlements. The model treats the supplied plans as physical plans; the brief says the business plans to introduce a virtual-office membership with a business address and mail handling but no physical desk.
 
 `plan_entitlement`, linked to `plan_version`, can represent those features without adding a new table for virtual members or adding many nullable columns to `member`:
 
@@ -320,33 +322,34 @@ This is the reason to retain `plan_entitlement`. It is connected to a stated fut
 
 ### Invoice and invoice_line
 
-`invoice` is required by the invoices CSV and the revenue questions. `bill_to_company_id` is nullable because the CSV identifies the member but does not provide a separate bill-to field. The invoice `*_at_issue` columns preserve the historical plan and price values. `invoice_line` is recommended because the brief requires reconstruction of an invoice and explanation of why one month differs from another.
+`invoice` and `invoice_line` are the normalized target tables for invoices. The source invoice rows remain in staging because they do not provide issue times or charge breakdowns. `bill_to_company_id` is nullable because the source identifies the member but does not provide a separate bill-to field. Once the missing facts are supplied, `invoice` will reference the exact plan-price period used when it was issued, and `invoice_line` will store each billed charge.
+
+After source invoice details are available, draft invoices and their lines can be edited while being prepared. When an invoice is issued, its financial details and lines become immutable. An issued invoice can only change status to paid or void; it cannot be deleted. A non-draft invoice must have at least one line, and the sum of its rounded line amounts must equal its recorded total. Add the invoice and its lines, then issue it in the same transaction so the database can validate the complete invoice at commit.
 
 For example, an invoice could contain:
 
 ```text
 monthly plan fee     300
 extra room hours     2 x 60
-credit               -20
 ```
 
-The invoice line records the calculation components instead of storing only an unexplained total.
+The invoice lines record the charge components instead of storing only an unexplained total. Credits are outside the current model.
 
-### Invoice plan values at issue time
+### Invoice plan and price at issue time
 
-The invoice `*_at_issue` columns preserve the plan name, type, allowance, and prices used when the invoice was raised.
+`invoice.plan_price_history_id_at_issue` references the exact price-history row used for the invoice. That row identifies the plan version, which identifies the plan name and type. Queries can retrieve these details through joins instead of copying them onto `invoice`.
 
-The brief requires this because an old invoice must remain explainable after a member changes plan or a plan price changes. The current plan data remains normalized in `plan`, `plan_version`, and `plan_price_history`, while the invoice stores the facts used for a past financial record.
+When an invoice is issued, the schema checks that the price period and the member's plan period are both valid on `issued_at`. The schema prevents changing the price values of a row referenced by a non-draft invoice and prevents deleting price-history rows. Future prices use new history rows.
 
-This is intentional historical denormalization. The snapshot values belong directly on the invoice because they describe the calculation used to produce that invoice.
+This keeps old invoices explainable without copying plan and price values onto every invoice. `invoice_line.unit_price_ghs` remains because it records the amount actually charged for that line. `invoice.total_amount_ghs` remains the amount recorded on the source invoice; the schema requires it to equal the sum of line amounts when the invoice is issued.
 
 ### Company billing
 
-The required revenue question remains member-based through `invoice.member_id`. The bookings export includes a member note requesting company billing, but the invoices export has no separate bill-to field. Therefore, `invoice.bill_to_company_id` is optional and should be populated only when the recipient is confirmed.
+The current revenue question aggregates issued and paid rows from `staging.invoices_raw`, then full-joins the totals to member profiles by case-insensitive email. Members without invoices remain in the result with zero revenue, and unmatched invoice emails remain visible with an explicit label and are reported separately. After normalized invoices are loaded, the question remains member-based through `invoice.member_id`. The bookings export includes a member note requesting company billing, but the invoices export has no separate bill-to field. Therefore, `invoice.bill_to_company_id` is optional and should be populated only when the recipient is confirmed.
 
 ### Booking_history
 
-The brief says that when a booking changes, the manager wants to know who changed it and when. `booking_history` records the action, old values, new values, actor, and time.
+The brief says that when a booking or price changes, the manager wants to know who changed it and when. The audit tables record the action, old values, new values, actor, and time. The actor is PostgreSQL's authenticated `session_user`, not a caller-settable session variable. Staff need individual database logins for individual attribution; a shared login such as `postgres` can identify only that shared account.
 
 The current state belongs in `booking`. The history belongs in `booking_history`. This avoids losing the old resource or hour when a booking is moved or cancelled.
 
@@ -358,16 +361,16 @@ The raw booking export is not in third normal form because it repeats member det
 
 Resource details are stored once in `resource`. Member details are stored once in `member`. Plan identity, plan versions, prices, entitlements, and member plan periods are stored separately because they change at different rates.
 
-The invoice snapshot and invoice lines are deliberate exceptions for historical accounting. An invoice must preserve what was used at the time it was issued. Recalculating an old invoice only from today's plan table would make historical evidence unreliable.
+Invoices reference the exact price-history row used at issue rather than copying plan and price attributes. The referenced history is retained, and its price values cannot be changed after an invoice uses them. Issued invoices and their lines are immutable, and the invoice total must match the sum of the line amounts. Retaining `invoice.total_amount_ghs` is a deliberate stored-source-total exception: it preserves the amount supplied on the invoice while the schema enforces that it agrees with the lines.
 
 ### History and audit
 
 The model has two kinds of history:
 
 - Business history: `member_plan_history` and `plan_price_history` answer what plan version or price applied during a period.
-- Change audit: `booking_history` records who changed a booking and when.
+- Change audit: `booking_history` records who changed a booking and when. `plan_price_history_audit` records changes to price-history rows. Both record PostgreSQL's authenticated login identity.
 
-The invoice stores the issue-time pricing values because an invoice is a financial record and must remain explainable.
+The invoice points to the exact price-history row used when it was issued, so later price changes do not replace the historical source.
 
 ### Future virtual-office membership
 
@@ -387,10 +390,10 @@ A document store would be reasonable if notes became an independent feature with
 
 | Question | Main tables | Calculation or rule |
 |---|---|---|
-| Room utilization | `resource`, `booking` | Generate weekday hours from 09:00 to 17:00 and left join active room bookings so unused rooms remain. |
-| Revenue per member | `member`, `invoice` | Sum invoice totals by member and billing month. |
-| Members below allowance | `member`, `booking`, `resource`, `member_plan_history`, `plan_price_history` | Count February room hours and compare with the price period active for the member. |
-| Reconstruct Zainab’s invoice | `invoice`, `invoice_line`, `plan_version` | Read issue-time snapshot columns and charge lines; do not use current prices. |
+| Room utilization | `resource`, `booking` | Generate weekday hours from 09:00 to 17:00 and left join room bookings so rooms with no bookings remain. |
+| Revenue per member | `member`, `staging.invoices_raw` | Sum staged issued and paid source amounts by member and billing month; include members with no invoices. |
+| Members below allowance | `member`, `booking`, `resource`, `member_plan_history`, `plan_price_history` | Count February room hours and compare them with the included hours on the plan and price period active on 2025-02-28; do not prorate plan changes. |
+| Reconstruct Zainab’s invoice | `staging.invoices_raw` for the current report; normalized invoice tables later | Report the staged amount and status now. Wait for issue time and line details before normalized reconstruction. |
 | Plan on a date | `member_plan_history`, `plan_version`, `plan` | Select the history row whose half-open period contains the requested date. |
 
 ## 10. Ambiguity log
@@ -401,25 +404,37 @@ A document store would be reasonable if notes became an independent feature with
 | Are rooms and desks different booking processes? | No. Both use `booking`. | Both are booked by one whole hour and follow the same double-booking rule. |
 | Is the plan name an enum? | Store plan names in `plan.plan_name` with a unique constraint. | New plans can be added as data without changing the database type. |
 | Does every member belong to a company? | No. `member.company_id` is nullable. | Freelancers are shown in the sample data. |
-| Where should company notes be stored? | Use a separate `company_note` table. | The brief mentions company notes, and a child table supports multiple notes and history without overwriting data. |
+| Does the CSV value `Freelance` identify a company? | No; map it to a null company for the member. | It describes a member's working arrangement, not a company entity. |
+| How should repeated member rows be reconciled? | Match members by case-insensitive email and do not replace known company or name values with blanks. | The export contains an uppercase email and a blank company for a member whose other rows provide those details. |
+| Where should company notes be stored? | Use a separate `company_note` table. | The brief mentions company notes, and a child table supports multiple typed notes without putting them in one field. |
+| Are company notes present in the supplied CSVs? | No; do not turn member booking notes into company notes without confirmation. | The export has no separate company-note field or ownership information. |
 | Can members have many notes? | Yes. Use `member_note`. | Notes can be added without overwriting older notes. |
+| How should repeated member notes in the booking export be loaded? | Store each distinct note once per member; do not treat repetitions on bookings as separate notes or infer when a note was written. | The export repeats the same note on multiple booking rows and supplies no note timestamp. An import timestamp must not be presented as the note's original creation time. |
+| Who authored the exported notes? | Use an explicit source/import label if notes are loaded; do not claim the importer wrote the original note. | The booking export contains note text but no note author. |
 | What does `current_plan` in bookings mean? | Treat it as the plan recorded as current at the export snapshot, not as historical truth. | It does not establish which plan applied on earlier dates; use `plan_changes` for dated history. |
 | What does `changed_on` mean in plan changes? | It is the effective date of the new plan. | The old period ends at this date, and the new period starts at this date. |
 | What are the plan-period boundaries? | Use half-open periods: inclusive `valid_from`, exclusive `valid_to`. | A change on 2025-02-01 cannot overlap the previous period. |
-| How is each member’s starting plan for the reporting window determined? | Use the `new_plan` from the latest change before 2025-01-01. If there is no earlier change but a change occurs during the window, use that row’s `old_plan` at the start of the window. If no changes are recorded, use `current_plan` from the bookings export and assume it remained unchanged during the window. | This assumes `plan_changes` contains every change during the window. The exports do not establish actual membership start dates or earlier plan history. |
-| How is the known double booking handled? | Quarantine both conflicting source rows until investigated. | No source row is silently discarded and no invalid duplicate enters the final table. |
+| How is each member’s starting plan for the reporting window determined? | Use the `new_plan` from the latest change before 2025-01-01. If there is no earlier change and the first in-window change is after 2025-01-01, use that row’s `old_plan` at the start. A change effective on 2025-01-01 applies from that date. If no changes are recorded, use `current_plan` from the bookings export and assume it remained unchanged during the window. | This assumes `plan_changes` contains every change during the window. The exports do not establish actual membership start dates or earlier plan history. |
+| Who and when are recorded for a baseline plan-history row inferred from the export? | Use an explicit import/source label for `changed_by` and the row-recording time for `changed_at`; do not present either as the original membership-change actor or time. | The baseline assignment is inferred from exports and has no original actor or timestamp. |
+| When did the prices in `plans.csv` take effect? | For the lab's reporting window, assume the supplied prices applied from 2025-01-01 through 2025-02-28 unless the business supplies dated price changes. | The CSV contains current prices but no effective dates; this is a bounded reporting assumption, not proven price history. |
+| What type are the supplied plans? | Treat the supplied plans as physical plans; add a virtual plan when that offering is introduced. | The brief describes the existing offering as physical and the virtual office as a future addition; `plans.csv` does not include a type column. |
+| How is the known double booking handled? | Keep both conflicting rows in raw staging until investigated; insert only the resolved booking in the final table. | No source row is silently discarded and no invalid duplicate enters the final table. |
 | Can a company be billed instead of a member? | Add nullable `invoice.bill_to_company_id`; keep `invoice.member_id` required. | Member revenue remains queryable and company billing is represented when confirmed. |
+| Does the booking note “Invoice to the company” prove the invoice recipient? | No; leave `bill_to_company_id` unset until the recipient is confirmed. | The note is not a structured invoice instruction and the invoice export has no bill-to field. |
 | Can plan prices change while the plan name stays the same? | Yes. Add a new `plan_price_history` period. | Old prices remain available for old invoices. |
-| Why preserve plan values on invoices? | Store `*_at_issue` snapshot columns on `invoice`. | Old invoices remain explainable after later plan changes while keeping the schema simple. |
-| Is an invoice made of multiple charges? | Assume yes and keep `invoice_line`. | This explains monthly fees, extra hours, credits, and differences. |
+| How are invoice plan and price details preserved? | Reference the exact `plan_price_history` row on `invoice`; retrieve plan details through joins. | This avoids copying plan and price values while retaining the historical source used for the invoice. |
+| Can an invoice line charge another member's booking? | No; a referenced booking must belong to the invoice member. | The company bill-to recipient may differ, but the member remains the person whose booking is being charged. |
+| Should the invoice total be stored as well as line amounts? | Keep the source total and require it to equal the sum of the lines when issued. | This is a deliberate stored-source-total exception; retaining it preserves the amount supplied on the invoice while the constraint prevents divergence. |
+| Is an invoice made of multiple charges? | Assume yes and keep `invoice_line`. | This explains monthly fees, extra hours, and differences between invoices. Credits are outside the current model. |
+| How are invoice issue times and line items populated from the supplied export? | Do not invent them. Keep those rows in staging until the business supplies issue times and charge details; issue an invoice only after its lines reconcile to its total. | The invoice CSV has neither `issued_at` nor line-item details, so it cannot establish those facts or a complete invoice reconstruction. |
+| Does every invoice email have a member profile? | Keep unmatched invoice emails visible in staged revenue reports and list them separately; do not invent a member profile. | The invoice export contains an email with no matching profile in the bookings export. |
+| When is an invoice editable? | A draft is editable while prepared; on issue, freeze its financial fields and lines. Allow only an issued invoice's status to move to paid or void. | This preserves a reconstructable issued invoice while allowing normal draft preparation and payment-status updates. |
+| How is the audit actor identified? | Record PostgreSQL's authenticated `session_user`; use individual database logins when staff-level attribution is needed. | A caller-settable actor value is not authentication, and a shared login identifies only the shared account. |
+| What does the first booking audit event mean for an imported booking? | It records when and by whom the row was first loaded into this database, not when the original booking was made. | The bookings export contains no original creation time or creator. |
 | Do desk hours count against included room hours? | No. The allowance is specifically named room hours. | A separate desk entitlement can be added if the business defines one. |
 | Is there one invoice per member per month? | Assume yes for the lab. | Add a unique constraint on member and billing month. |
-| Are all rooms available on weekdays from 09:00 to 17:00? | Assume yes for the current queries. | This is the availability rule given in the business questions. |
+| Are all listed rooms available on weekdays from 09:00 to 17:00? | Treat every room in the resource list as available during those hours for the reporting window. | The business question gives that schedule and the exports contain no room closure or downtime history. |
 | Can bookings start outside 09:00–17:00? | Assume bookings start between 09:00 and 16:00 so each one-hour booking ends by 17:00. | The supplied bookings contain no starts before 09:00 or at or after 17:00. The business questions define this window for room availability but do not state a booking-time restriction. |
+| How is plan allowance handled if a member changes plan during February? | Compare February usage against the included room hours on the plan active on 2025-02-28; do not prorate. | The brief provides no proration rule, so the query uses a consistent end-of-month comparison. |
 | Should cancelled bookings block reuse of the hour? | Treat cancelled bookings as no longer active. | Use a partial unique index if cancelled history is retained. |
 | What booking changes need audit? | Record creation, movement, cancellation, and status changes. | These are the changes most likely to matter in disputes. |
-
-
-
-
-
